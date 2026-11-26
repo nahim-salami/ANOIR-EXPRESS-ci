@@ -1,0 +1,113 @@
+name: CI (proxy) — ANOIR-EXPRESS
+
+# Exécute la CI du dépôt PRIVÉ imdf12/ANOIR-EXPRESS sur ce dépôt PUBLIC
+# (Actions gratuites). Le code privé est cloné au runtime via une clé de
+# déploiement en lecture seule (secret PRIVATE_REPO_DEPLOY_KEY). Aucun code
+# source ni secret n'est publié ; aucun artefact n'est téléversé.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branche ou SHA du dépôt privé à vérifier
+        required: true
+        default: main
+
+concurrency:
+  group: ci-proxy-${{ github.event.inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flutter:
+    name: Flutter · analyze + test (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - packages/anoir_core
+          - apps/anoir_express
+          - apps/anoir_livreur
+          - apps/anoir_business
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
+    steps:
+      - name: Checkout (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: ${{ github.event.inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test
+        run: flutter test
+
+  api:
+    name: API · build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - name: Checkout (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: ${{ github.event.inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (inclut prisma generate via prebuild)
+        run: npm run build
+
+  web:
+    name: Web (Business) · build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: ${{ github.event.inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Build
+        run: npm run build
