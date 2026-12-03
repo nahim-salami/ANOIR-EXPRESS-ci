@@ -1,0 +1,78 @@
+name: Build APK — Anoir Express
+
+# Compile l'APK de l'app client (dépôt PRIVÉ) sur ce dépôt PUBLIC
+# (Actions gratuites), puis publie l'APK en RELEASE du dépôt privé —
+# téléchargeable seulement par ceux qui ont accès au privé. L'APK n'est
+# jamais déposé en artefact public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branche ou SHA du dépôt privé à compiler
+        required: true
+        default: main
+      api_url:
+        description: URL de l'API (optionnel)
+        required: false
+        default: ''
+
+concurrency:
+  group: build-express-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: APK Express (release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: ${{ github.event.inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Générer l'échafaudage Android
+        working-directory: apps/anoir_express
+        run: flutter create . --platforms=android --org com.anoir --project-name anoir_express
+
+      - name: Dépendances
+        working-directory: apps/anoir_express
+        run: flutter pub get
+
+      - name: Build APK (release)
+        working-directory: apps/anoir_express
+        run: |
+          if [ -n "${{ github.event.inputs.api_url }}" ]; then
+            flutter build apk --release --dart-define=API_URL=${{ github.event.inputs.api_url }}
+          else
+            flutter build apk --release
+          fi
+
+      - name: Publier l'APK en release privée
+        working-directory: apps/anoir_express
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          OUT=anoir-express-${{ github.run_number }}.apk
+          cp "$APK" "$OUT"
+          gh release create "express-apk-${{ github.run_number }}" "$OUT" \
+            --repo imdf12/ANOIR-EXPRESS \
+            --title "Anoir Express — APK de test #${{ github.run_number }}" \
+            --notes "Build de test de l'app client. ref: ${{ github.event.inputs.ref }}. Installe en autorisant les sources inconnues."
+          echo "RELEASE_URL=https://github.com/imdf12/ANOIR-EXPRESS/releases/tag/express-apk-${{ github.run_number }}" >> "$GITHUB_STEP_SUMMARY"
