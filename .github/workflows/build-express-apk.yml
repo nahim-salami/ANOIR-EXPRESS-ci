@@ -64,7 +64,13 @@ jobs:
 
       - name: Icône de lancement
         working-directory: apps/anoir_express
-        run: dart run flutter_launcher_icons
+        run: |
+          dart run flutter_launcher_icons
+          # Supprime l'icône adaptative générée par `flutter create` (logo
+          # Flutter) : on garde l'icône héritée (logo Anoir plein).
+          rm -f android/app/src/main/res/mipmap-anydpi-v26/ic_launcher*.xml
+          rm -f android/app/src/main/res/drawable*/ic_launcher_foreground.xml 2>/dev/null || true
+          echo "--- mipmap-anydpi-v26 restant ---"; ls android/app/src/main/res/mipmap-anydpi-v26/ 2>/dev/null || echo "(aucun)"
 
       - name: Build APK (release)
         working-directory: apps/anoir_express
