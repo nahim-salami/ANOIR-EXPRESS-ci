@@ -48,6 +48,17 @@ jobs:
         working-directory: apps/anoir_livreur
         run: flutter create . --platforms=android --org com.anoir --project-name anoir_livreur
 
+      - name: Désactiver le lint release (bug lint déclenché par image_picker)
+        working-directory: apps/anoir_livreur
+        run: |
+          F=android/app/build.gradle.kts
+          if [ -f "$F" ]; then
+            sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' "$F"
+            echo "--- lint block ---"; grep -n "checkReleaseBuilds" "$F" || echo "(non inséré)"
+          else
+            echo "build.gradle.kts introuvable"
+          fi
+
       - name: Manifeste (permissions + nom de l'app)
         working-directory: apps/anoir_livreur
         run: |
