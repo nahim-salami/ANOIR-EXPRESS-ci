@@ -154,7 +154,16 @@ jobs:
           for component in $REQUIRED_COMPONENTS; do
             case " $COMPONENTS " in *" $component "*) ;; *) echo "::error::Composant « $component » absent du manifeste."; fail=1 ;; esac
           done
-          case " $FGS_TYPES " in *location*) ;; *) echo "::error::Aucun service de premier plan de type « location »."; fail=1 ;; esac
+          # bundletool écrit le type en clair (« location ») ou en valeur (bit 8).
+          has_location=0
+          for type in $FGS_TYPES; do
+            case "$type" in
+              *location*) has_location=1 ;;
+              ''|*[!0-9]*) ;;
+              *) [ $(( type & 8 )) -ne 0 ] && has_location=1 ;;
+            esac
+          done
+          [ "$has_location" = 1 ] || { echo "::error::Aucun service de premier plan de type « location » ($FGS_TYPES)."; fail=1; }
           [ "$fail" = 0 ] || exit 1
 
           # Retire la signature jetable : MANIFEST.MF et les fichiers de signature.
