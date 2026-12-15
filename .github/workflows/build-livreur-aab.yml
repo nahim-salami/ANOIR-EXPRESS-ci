@@ -36,6 +36,15 @@ env:
     android.permission.ACCESS_FINE_LOCATION
     android.permission.ACCESS_COARSE_LOCATION
     android.permission.CAMERA
+    android.permission.ACCESS_BACKGROUND_LOCATION
+    android.permission.FOREGROUND_SERVICE
+    android.permission.FOREGROUND_SERVICE_LOCATION
+    android.permission.RECEIVE_BOOT_COMPLETED
+    android.permission.POST_NOTIFICATIONS
+  # Suivi de position app fermée (plugin packages/anoir_tracking du dépôt privé).
+  REQUIRED_COMPONENTS: >-
+    com.anoirbilly.anoir_tracking.TrackingService
+    com.anoirbilly.anoir_tracking.TrackingBootReceiver
   MIN_TARGET_SDK: '35'
   BUNDLETOOL_VERSION: '1.17.2'
 
@@ -130,6 +139,8 @@ jobs:
           MINSDK="$(manifest /manifest/uses-sdk/@android:minSdkVersion)"
           LABEL="$(manifest /manifest/application/@android:label)"
           PERMS="$(manifest /manifest/uses-permission/@android:name | sort | tr '\n' ' ')"
+          COMPONENTS="$( { manifest /manifest/application/service/@android:name; manifest /manifest/application/receiver/@android:name; } | tr '\n' ' ')"
+          FGS_TYPES="$(manifest /manifest/application/service/@android:foregroundServiceType | tr '\n' ' ')"
 
           fail=0
           [ "$PKG" = "$APPLICATION_ID" ] || { echo "::error::Identifiant « $PKG », attendu « $APPLICATION_ID »."; fail=1; }
@@ -140,6 +151,10 @@ jobs:
           for permission in $REQUIRED_PERMISSIONS; do
             case " $PERMS " in *" $permission "*) ;; *) echo "::error::Permission « $permission » absente."; fail=1 ;; esac
           done
+          for component in $REQUIRED_COMPONENTS; do
+            case " $COMPONENTS " in *" $component "*) ;; *) echo "::error::Composant « $component » absent du manifeste."; fail=1 ;; esac
+          done
+          case " $FGS_TYPES " in *location*) ;; *) echo "::error::Aucun service de premier plan de type « location »."; fail=1 ;; esac
           [ "$fail" = 0 ] || exit 1
 
           # Retire la signature jetable : MANIFEST.MF et les fichiers de signature.

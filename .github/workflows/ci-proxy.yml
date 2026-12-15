@@ -27,6 +27,7 @@ jobs:
       matrix:
         package:
           - packages/anoir_core
+          - packages/anoir_tracking
           - apps/anoir_express
           - apps/anoir_livreur
           - apps/anoir_business
