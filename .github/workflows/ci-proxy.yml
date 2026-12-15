@@ -86,6 +86,10 @@ jobs:
       - name: Build (inclut prisma generate via prebuild)
         run: npm run build
 
+      # Comme ci-verify.yml du dépôt privé, en plus large : toute la suite.
+      - name: Tests
+        run: npx jest --runInBand
+
   web:
     name: Web (Business) · build
     runs-on: ubuntu-latest
