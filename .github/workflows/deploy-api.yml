@@ -1,0 +1,112 @@
+name: Déploiement API (relais)
+
+# Déploie l'API du dépôt PRIVÉ imdf12/ANOIR-EXPRESS (branche main) sur le VPS,
+# comme deploy-api.yml du dépôt privé, tant que les Actions de celui-ci sont
+# bloquées. Lancement manuel seulement (workflow_dispatch : réservé aux
+# comptes qui ont le droit d'écrire ici, jamais déclenché par une PR).
+# Clés, adresses et chemins : secrets de l'environnement « production »,
+# ouvert à la seule branche main de ce dépôt. Les journaux de ce dépôt sont
+# publics : la sortie du serveur est gardée dans un fichier du runner, et
+# seules les lignes utiles (migrations, état du processus) sont affichées.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-api-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ vars.VPS_PORT != '' && vars.VPS_PORT || '22' }}
+      API_SERVER_PATH: ${{ secrets.API_SERVER_PATH }}
+      API_PM2_NAME: ${{ vars.API_PM2_NAME != '' && vars.API_PM2_NAME || 'anoir-api' }}
+
+    steps:
+      - name: Checkout (dépôt privé, main)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Version déployée
+        run: git log -1 --format='%h %s'
+
+      - name: Validate deploy configuration
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          missing=0
+          for name in VPS_HOST VPS_USER VPS_SSH_KEY API_SERVER_PATH; do
+            if [ -z "${!name}" ]; then echo "Secret manquant : ${name}"; missing=1; fi
+          done
+          exit "${missing}"
+
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -p "${VPS_PORT}" -H "${VPS_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
+          test -s ~/.ssh/known_hosts
+
+      - name: Sync api folder
+        run: |
+          ssh -p "${VPS_PORT}" "${VPS_USER}@${VPS_HOST}" "mkdir -p '${API_SERVER_PATH}'"
+          rsync -az --delete -e "ssh -p ${VPS_PORT}" \
+            --filter='P .env' \
+            --filter='P .env.*' \
+            --exclude '.git' \
+            --exclude 'node_modules' \
+            --exclude 'dist' \
+            --exclude 'dbdata' \
+            --exclude 'pgdata' \
+            ./api/ "${VPS_USER}@${VPS_HOST}:${API_SERVER_PATH}/"
+
+      - name: Install, build and restart API
+        run: |
+          set +e
+          log="${RUNNER_TEMP}/serveur.log"
+          ssh -p "${VPS_PORT}" "${VPS_USER}@${VPS_HOST}" > "${log}" 2>&1 <<EOF
+          set -e
+          cd "${API_SERVER_PATH}"
+          npm ci
+          npx prisma generate
+          npx prisma migrate deploy
+          npm run build
+
+          if pm2 describe "${API_PM2_NAME}" >/dev/null 2>&1; then
+            pm2 restart "${API_PM2_NAME}" --update-env
+          else
+            pm2 start ecosystem.config.js --only "${API_PM2_NAME}"
+          fi
+
+          pm2 save
+          EOF
+          status=$?
+          grep -E "migrations? found|Applying migration|No pending migrations|successfully applied|${API_PM2_NAME}.*(online|errored|stopped)" "${log}" \
+            | sed -E 's/[│|]/ /g; s/ +/ /g' | head -n 40
+          if [ "${status}" -ne 0 ]; then
+            echo "Échec sur le serveur (code ${status}). Fin du journal :"
+            tail -n 40 "${log}"
+            exit "${status}"
+          fi
+
+      - name: Smoke test
+        run: |
+          sleep 5
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://api.anoirexpress.com/api/v1/promo-codes/stats)
+          echo "GET /promo-codes/stats sans session -> ${code} (401 attendu : l'API répond)"
+          test "${code}" = "401"
