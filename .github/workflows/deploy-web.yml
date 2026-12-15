@@ -1,0 +1,128 @@
+name: Déploiement tableau de bord (relais)
+
+# Compile le tableau de bord du dépôt PRIVÉ imdf12/ANOIR-EXPRESS (branche
+# main) et l'envoie sur l'hébergement cPanel de anoirexpress.com, comme
+# deploy-web.yml du dépôt privé, tant que les Actions de celui-ci sont
+# bloquées. Lancement manuel seulement. Clé, hôte, compte et chemin : secrets
+# de l'environnement « production », ouvert à la seule branche main de ce
+# dépôt. Jamais touchés sur le serveur : .env, storage/, .well-known/, les
+# .htaccess, node_modules/ et les archives .zip.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-web-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+      CPANEL_USER: ${{ secrets.CPANEL_USER }}
+      CPANEL_PORT: ${{ vars.CPANEL_PORT != '' && vars.CPANEL_PORT || '21098' }}
+      WEB_SERVER_PATH: ${{ secrets.WEB_SERVER_PATH }}
+
+    steps:
+      - name: Checkout (dépôt privé, main)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Version déployée
+        run: git log -1 --format='%h %s'
+
+      - name: Validate deploy configuration
+        env:
+          CPANEL_SSH_KEY: ${{ secrets.CPANEL_SSH_KEY }}
+        run: |
+          missing=0
+          for name in CPANEL_SSH_KEY CPANEL_HOST CPANEL_USER WEB_SERVER_PATH; do
+            if [ -z "${!name}" ]; then echo "Secret manquant : ${name}"; missing=1; fi
+          done
+          exit "${missing}"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer:v2
+
+      - name: Build front-end
+        working-directory: web
+        run: |
+          npm ci --legacy-peer-deps
+          npm run build
+          test -f public/build/manifest.json
+
+      - name: Install PHP dependencies (production)
+        working-directory: web
+        run: composer install --no-dev --optimize-autoloader --no-interaction --no-progress
+
+      - name: Configure SSH
+        env:
+          CPANEL_SSH_KEY: ${{ secrets.CPANEL_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${CPANEL_SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -p "${CPANEL_PORT}" -H "${CPANEL_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
+          test -s ~/.ssh/known_hosts
+
+      - name: Sync files
+        run: |
+          # Les chemins exclus ne sont ni envoyés ni supprimés côté serveur.
+          rsync -rlz --delete --omit-dir-times --no-perms --chmod=D755,F644 \
+            -e "ssh -p ${CPANEL_PORT}" \
+            --exclude '.git' \
+            --exclude 'node_modules' \
+            --exclude '/.env' \
+            --exclude '/.env.*' \
+            --exclude '/storage' \
+            --exclude '/.well-known' \
+            --exclude '/.htaccess' \
+            --exclude '/public/.htaccess' \
+            --exclude '/public/storage' \
+            --exclude '/public/mockServiceWorker.js' \
+            --exclude '*.zip' \
+            --exclude '/tests' \
+            --exclude '/.vscode' \
+            ./web/ "${CPANEL_USER}@${CPANEL_HOST}:${WEB_SERVER_PATH}/"
+
+      - name: Clear caches and migrate
+        run: |
+          set +e
+          log="${RUNNER_TEMP}/serveur.log"
+          ssh -p "${CPANEL_PORT}" "${CPANEL_USER}@${CPANEL_HOST}" > "${log}" 2>&1 <<EOF
+          set -e
+          cd "${WEB_SERVER_PATH}"
+          php artisan migrate --force
+          php artisan optimize:clear
+          php artisan --version
+          EOF
+          status=$?
+          grep -E "Nothing to migrate|Migrating|DONE|Laravel Framework" "${log}" | head -n 40
+          if [ "${status}" -ne 0 ]; then
+            echo "Échec sur le serveur (code ${status}). Fin du journal :"
+            tail -n 40 "${log}"
+            exit "${status}"
+          fi
+
+      - name: Smoke test
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' https://anoirexpress.com/)
+          echo "https://anoirexpress.com -> ${code}"
+          test "${code}" = "200"
