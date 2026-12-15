@@ -154,13 +154,14 @@ jobs:
           for component in $REQUIRED_COMPONENTS; do
             case " $COMPONENTS " in *" $component "*) ;; *) echo "::error::Composant « $component » absent du manifeste."; fail=1 ;; esac
           done
-          # bundletool écrit le type en clair (« location ») ou en valeur (bit 8).
+          # bundletool écrit le type en clair (« location ») ou en valeur
+          # (bit 8, ex. 0x00000008).
           has_location=0
           for type in $FGS_TYPES; do
             case "$type" in
               *location*) has_location=1 ;;
-              ''|*[!0-9]*) ;;
-              *) [ $(( type & 8 )) -ne 0 ] && has_location=1 ;;
+              0x[0-9a-fA-F]*|[0-9]*)
+                if [ $(( type & 8 )) -ne 0 ]; then has_location=1; fi ;;
             esac
           done
           [ "$has_location" = 1 ] || { echo "::error::Aucun service de premier plan de type « location » ($FGS_TYPES)."; fail=1; }
