@@ -1,0 +1,189 @@
+name: Build AAB non signé — Anoir Express
+
+# Compile l'App Bundle (AAB) de l'app client (dépôt PRIVÉ) sur ce dépôt PUBLIC
+# (Actions gratuites), SANS la clé d'importation du Play Store :
+#   - Gradle signe le build avec une clé JETABLE, dont la signature est retirée
+#     juste après ;
+#   - l'AAB non signé est déposé en release BROUILLON du dépôt privé (jamais
+#     ici), puis signé sur le poste avec la clé d'importation (jarsigner).
+# Mêmes réglages que `release-express-play.yml` du dépôt privé.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branche ou SHA du dépôt privé à compiler
+        required: true
+        default: main
+      build_name:
+        description: Nom de version visible (ex. 2.0.1)
+        required: true
+      build_number:
+        description: versionCode, entier strictement croissant (ex. 202)
+        required: true
+
+concurrency:
+  group: build-express-aab
+  cancel-in-progress: true
+
+env:
+  APP_DIR: apps/anoir_express
+  APPLICATION_ID: com.anoirbilly.anoirexpress
+  APP_LABEL: Anoir Express
+  REQUIRED_PERMISSIONS: >-
+    android.permission.INTERNET
+    android.permission.ACCESS_FINE_LOCATION
+    android.permission.ACCESS_COARSE_LOCATION
+  MIN_TARGET_SDK: '35'
+  BUNDLETOOL_VERSION: '1.17.2'
+
+jobs:
+  aab:
+    name: AAB Anoir Express (non signé)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: imdf12/ANOIR-EXPRESS
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Générer l'échafaudage Android
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter create . --platforms=android --org com.anoirbilly --project-name anoir_express
+
+      - name: Configurer le projet (identifiant, nom, permissions, signature)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          python3 tool/configure_android_release.py \
+            --application-id "$APPLICATION_ID" --label "$APP_LABEL"
+
+      - name: Dépendances
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter pub get
+
+      - name: Icône de lancement
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          dart run flutter_launcher_icons
+          rm -f android/app/src/main/res/mipmap-anydpi-v26/ic_launcher*.xml
+          rm -f android/app/src/main/res/drawable*/ic_launcher_foreground.xml 2>/dev/null || true
+
+      - name: Clé jetable (le build Gradle exige une signature)
+        run: |
+          KS="$RUNNER_TEMP/jetable.jks"
+          PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$PASS"
+          keytool -genkeypair -keystore "$KS" -storetype PKCS12 \
+            -storepass "$PASS" -keypass "$PASS" -alias jetable \
+            -keyalg RSA -keysize 2048 -validity 2 \
+            -dname "CN=Cle jetable Anoir (signature retiree apres le build)"
+          {
+            echo "ANOIR_KS_FILE=$KS"
+            echo "ANOIR_KS_PASS=$PASS"
+            echo "ANOIR_KEY_ALIAS=jetable"
+            echo "ANOIR_KEY_PASS=$PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Build App Bundle (release)
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: flutter build appbundle --release --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER"
+
+      - name: Vérifier l'AAB puis retirer la signature jetable
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          AAB=build/app/outputs/bundle/release/app-release.aab
+          test -f "$AAB"
+          curl -fsSL -o "$RUNNER_TEMP/bundletool.jar" \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          manifest() { java -jar "$RUNNER_TEMP/bundletool.jar" dump manifest --bundle "$AAB" --xpath "$1"; }
+          PKG="$(manifest /manifest/@package)"
+          VCODE="$(manifest /manifest/@android:versionCode)"
+          VNAME="$(manifest /manifest/@android:versionName)"
+          TARGET="$(manifest /manifest/uses-sdk/@android:targetSdkVersion)"
+          MINSDK="$(manifest /manifest/uses-sdk/@android:minSdkVersion)"
+          LABEL="$(manifest /manifest/application/@android:label)"
+          PERMS="$(manifest /manifest/uses-permission/@android:name | sort | tr '\n' ' ')"
+
+          fail=0
+          [ "$PKG" = "$APPLICATION_ID" ] || { echo "::error::Identifiant « $PKG », attendu « $APPLICATION_ID »."; fail=1; }
+          [ "$LABEL" = "$APP_LABEL" ] || { echo "::error::Nom « $LABEL », attendu « $APP_LABEL »."; fail=1; }
+          [ "$VCODE" = "$BUILD_NUMBER" ] || { echo "::error::versionCode « $VCODE », attendu « $BUILD_NUMBER »."; fail=1; }
+          [ "$VNAME" = "$BUILD_NAME" ] || { echo "::error::Version « $VNAME », attendue « $BUILD_NAME »."; fail=1; }
+          [ "$TARGET" -ge "$MIN_TARGET_SDK" ] 2>/dev/null || { echo "::error::API cible « $TARGET » < $MIN_TARGET_SDK."; fail=1; }
+          for permission in $REQUIRED_PERMISSIONS; do
+            case " $PERMS " in *" $permission "*) ;; *) echo "::error::Permission « $permission » absente."; fail=1 ;; esac
+          done
+          [ "$fail" = 0 ] || exit 1
+
+          # Retire la signature jetable : MANIFEST.MF et les fichiers de signature.
+          OUT="$RUNNER_TEMP/anoir-express-${VNAME}-${VCODE}-non-signe.aab"
+          python3 - "$AAB" "$OUT" <<'PY'
+          import re, sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          sig = re.compile(r'^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$', re.I)
+          removed = 0
+          with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w') as zout:
+              for item in zin.infolist():
+                  if sig.match(item.filename):
+                      removed += 1
+                      continue
+                  zout.writestr(item, zin.read(item.filename))
+          print(f'{removed} fichier(s) de signature retiré(s)')
+          PY
+          if jarsigner -verify "$OUT" | grep -q "jar verified"; then
+            echo "::error::L'AAB est encore signé."; exit 1
+          fi
+          echo "AAB_OUT=$OUT" >> "$GITHUB_ENV"
+          {
+            echo "## AAB Anoir Express ${VNAME} (${VCODE}) — NON SIGNÉ"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Identifiant | \`$PKG\` |"
+            echo "| Nom affiché | $LABEL |"
+            echo "| Version | $VNAME (versionCode $VCODE) |"
+            echo "| API cible / minimale | $TARGET / $MINSDK |"
+            echo "| Permissions | $PERMS |"
+            echo "| Taille | $(du -h "$OUT" | cut -f1) |"
+            echo ""
+            echo "À signer avec la clé d'importation (jarsigner) avant la Play Console."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Déposer l'AAB en release brouillon du dépôt privé
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          TAG="express-aab-${{ github.run_number }}"
+          gh release create "$TAG" "$AAB_OUT" \
+            --repo imdf12/ANOIR-EXPRESS --draft --target "$SHA" \
+            --title "Anoir Express ${{ inputs.build_name }} (${{ inputs.build_number }}) — AAB non signé" \
+            --notes "AAB non signé, commit ${SHA}. À signer avec la clé d'importation avant de l'envoyer sur la Play Console."
+          echo "Release brouillon : $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Effacer la clé jetable
+        if: always()
+        run: rm -f "$RUNNER_TEMP/jetable.jks"
